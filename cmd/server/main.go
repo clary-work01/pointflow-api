@@ -65,7 +65,7 @@ func run() error {
 	}()
 
 	// ---- Routes  ----
-	r := api.NewRouter()
+	r := api.NewRouter(logger)
 
 	// ---- Start Server ----
 	server := &http.Server{
