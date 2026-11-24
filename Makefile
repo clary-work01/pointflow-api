@@ -17,3 +17,19 @@ migrate-up:
 
 migrate-down:
 	@migrate -path $(MIGRATION_PATH) -database "$(MIGRATE_DATEBASE_URL)" down 1
+
+# ---- Test ----
+TEST_DATABASE_URL ?= pointflow:pointflow@tcp(127.0.0.1:3306)/pointflow_test?parseTime=true&loc=UTC
+TEST_MIGRATE_URL  ?= mysql://pointflow:pointflow@tcp(127.0.0.1:3306)/pointflow_test
+
+.PHONY: test test-db test-integration
+test: ## 只跑 unit（integration 會自動 skip）
+	@go test -race -count=1 ./...
+
+test-db: ## 建測試庫並跑 migration（只要跑一次）
+	@docker compose exec mysql mysql -uroot -ppointflow -e \
+	  "CREATE DATABASE IF NOT EXISTS pointflow_test; GRANT ALL ON pointflow_test.* TO 'pointflow'@'%';"
+	@migrate -path $(MIGRATION_PATH) -database "$(TEST_MIGRATE_URL)" up
+
+test-integration:
+	@TEST_DATABASE_URL="$(TEST_DATABASE_URL)" go test -race -count=1 -v ./internal/wallet/...

@@ -9,7 +9,7 @@ import (
 )
 
 func NewMySQL(ctx context.Context, url string) (*gorm.DB, error) {
-	db, err := gorm.Open(mysql.Open(url))
+	db, err := gorm.Open(mysql.Open(url), &gorm.Config{TranslateError: true})
 	if err != nil {
 		return nil, fmt.Errorf("open gorm: %w", err)
 	}
