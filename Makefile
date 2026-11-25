@@ -22,7 +22,7 @@ migrate-down:
 TEST_DATABASE_URL ?= pointflow:pointflow@tcp(127.0.0.1:3306)/pointflow_test?parseTime=true&loc=UTC
 TEST_MIGRATE_URL  ?= mysql://pointflow:pointflow@tcp(127.0.0.1:3306)/pointflow_test
 
-.PHONY: test test-db test-integration
+.PHONY: test test-db test-integration test-db-drop test-db-reset
 test: ## 只跑 unit（integration 會自動 skip）
 	@go test -race -count=1 ./...
 
@@ -32,4 +32,10 @@ test-db: ## 建測試庫並跑 migration（只要跑一次）
 	@migrate -path $(MIGRATION_PATH) -database "$(TEST_MIGRATE_URL)" up
 
 test-integration:
-	@TEST_DATABASE_URL="$(TEST_DATABASE_URL)" go test -race -count=1 -v ./internal/wallet/...
+	@TEST_DATABASE_URL="$(TEST_DATABASE_URL)" go test -race -count=1 -v ./internal/...
+
+test-db-drop: ## 刪除測試庫
+	@docker compose exec mysql mysql -uroot -ppointflow -e \
+	  "DROP DATABASE IF EXISTS pointflow_test;"
+
+test-db-reset: test-db-drop test-db ## 刪掉測試庫並重建
