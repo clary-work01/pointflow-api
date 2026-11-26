@@ -3,7 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
-	"log/slog"
+	"io/fs"
 	"os"
 
 	"github.com/joho/godotenv"
@@ -21,8 +21,9 @@ func (c *Config) IsProduction() bool {
 
 // 所有環境變數只在 config 讀一次，其他地方只拿 cfg，也只在這裡集中驗證
 func Load() (Config, error) {
-	if err := godotenv.Load(); err != nil {
-		slog.Warn("failed to load .env file, using environment variables", "error", err)
+	if err := godotenv.Load(); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		// production 沒有 .env 是正常的，不用印；但檔案存在卻讀不了（權限、格式錯誤）就要回報
+		return Config{}, fmt.Errorf("load .env: %w", err)
 	}
 
 	cfg := Config{

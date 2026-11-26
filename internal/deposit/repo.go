@@ -29,6 +29,18 @@ func (r *Repo) insert(db *gorm.DB, o *Order) error {
 	return nil
 }
 
+func (r *Repo) findByOrderNo(db *gorm.DB, memberID int64, orderNo string) (*Order, error) {
+	var o Order
+	err := db.Where("order_no = ? AND member_id = ?", orderNo, memberID).Take(&o).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrOrderNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("find deposit order: %w", err)
+	}
+	return &o, nil
+}
+
 func (r *Repo) lockByOrderNo(db *gorm.DB, orderNo string) (*Order, error) {
 	var o Order
 	err := db.Clauses(clause.Locking{Strength: "UPDATE"}).

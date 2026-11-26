@@ -12,9 +12,12 @@ import (
 	"time"
 
 	"github.com/clary-work01/pointflow-api/internal/api"
+	"github.com/clary-work01/pointflow-api/internal/deposit"
 	"github.com/clary-work01/pointflow-api/internal/infra/db"
+	"github.com/clary-work01/pointflow-api/internal/member"
 	"github.com/clary-work01/pointflow-api/internal/platform/config"
 	"github.com/clary-work01/pointflow-api/internal/platform/logx"
+	"github.com/clary-work01/pointflow-api/internal/wallet"
 )
 
 const (
@@ -37,13 +40,13 @@ func run() error {
 	// ---- Config ----
 	cfg, err := config.Load()
 	if err != nil {
-		return err
+		return fmt.Errorf("load config: %w", err) // 這是唯一用預設 logger 印的錯誤，可以接受
 	}
-	slog.Info("load config success")
 
 	// ---- Logger ----
 	logger := logx.New(cfg.IsProduction())
 	slog.SetDefault(logger)
+	slog.Info("config loaded", "env", cfg.AppEnv, "port", cfg.Port) // 不要印 DATABASE_URL，裡面有密碼
 
 	// ---- MySQL ----
 	startCtx, cancel := context.WithTimeout(ctx, startupTimeout)
@@ -64,8 +67,14 @@ func run() error {
 		slog.Info("mysql closed")
 	}()
 
+	// ---- Wiring ----
+	memberSvc := member.NewService(member.NewRepo(gormDB))
+	walletSvc := wallet.NewService(wallet.NewRepo(gormDB))
+	depositSvc := deposit.NewService(gormDB, deposit.NewRepo(), walletSvc, memberSvc)
+	depositH := deposit.NewHandler(depositSvc)
+
 	// ---- Routes  ----
-	r := api.NewRouter(logger)
+	r := api.NewRouter(cfg.IsProduction(), logger, depositH)
 
 	// ---- Start Server ----
 	server := &http.Server{

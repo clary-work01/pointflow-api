@@ -39,3 +39,14 @@ test-db-drop: ## 刪除測試庫
 	  "DROP DATABASE IF EXISTS pointflow_test;"
 
 test-db-reset: test-db-drop test-db ## 刪掉測試庫並重建
+
+# ---- Seed ----
+.PHONY: seed db-reset
+
+seed: ## 建立開發用假資料（可重複執行）
+	@go run ./cmd/seed
+
+db-reset: ## 清空 dev DB → 重跑所有 migration → seed
+	@migrate -path $(MIGRATION_PATH) -database "$(MIGRATE_DATEBASE_URL)" down -all
+	@migrate -path $(MIGRATION_PATH) -database "$(MIGRATE_DATEBASE_URL)" up
+	@go run ./cmd/seed
