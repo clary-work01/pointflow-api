@@ -26,15 +26,18 @@ func NewService(db *gorm.DB, repo *Repo, w *wallet.Service, m *member.Service) *
 }
 
 func (s *Service) Create(ctx context.Context, in CreateInput) (*Order, error) {
-	// 跟錢包用同一套規則：> 0 且最多 4 位小數，不然 DB 會默默四捨五入
+	// 1. 驗證金額：> 0、最多 4 位小數（wallet.ValidAmount）不然 DB 會默默四捨五入
 	if !wallet.ValidAmount(in.Amount) {
 		return nil, ErrInvalidAmount
 	}
 
+	// 2. 會員是否 active
 	if err := s.member.EnsureActive(ctx, in.MemberID); err != nil {
 		return nil, fmt.Errorf("check member: %w", err)
 	}
 
+	// 3. 錢包是否存在
+	//    找不到 → ErrCurrencyNotSupported（4xx，使用者選錯幣別）
 	// 在 deposit 這層把 ErrWalletNotFound 轉成自己的語意：
 	// 建單時找不到錢包 = 使用者選了不支援的幣別（4xx）
 	// 回調時找不到錢包 = 資料出問題（5xx），兩者不能共用同一個對應
@@ -45,6 +48,8 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (*Order, error) {
 		return nil, fmt.Errorf("check wallet: %w", err)
 	}
 
+	// 4. 產生 order_no，insert status=pending
+	//    撞號 → 重試，最多 3 次；3 次都撞 → 當成 bug，回 500
 	// 撞號處理：UNIQUE 鍵加上重試
 	// 連續撞號 3 次幾乎不可能發生， 真的發生的話，多半是隨機數或 encoding 寫錯了，所以要當成非預期錯誤，回 500 並 log ERROR，不要繼續重試
 	for range maxOrderNoAttempts {
@@ -63,6 +68,8 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (*Order, error) {
 		if err != nil {
 			return nil, err
 		}
+
+		// 5. 回傳 order（之後接金流：這裡要回付款連結）
 		return o, nil
 	}
 	return nil, fmt.Errorf("create deposit order: %d attempts: %w", maxOrderNoAttempts, ErrDuplicateOrderNo)
@@ -81,12 +88,19 @@ func (s *Service) Get(ctx context.Context, memberID int64, orderNo string) (*Ord
 
 // 金流回調入帳
 func (s *Service) Confirm(ctx context.Context, in ConfirmInput) error {
+	// 開交易：
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// 1. FOR UPDATE 鎖單（找不到 → ErrOrderNotFound）
 		o, err := s.repo.lockByOrderNo(tx, in.OrderNo)
 		if err != nil {
 			return err
 		}
 
+		// 2. 依狀態分流：
+		//    success → 內容相同 = 重送，回成功（冪等）
+		//            → 內容不同 = ErrCallbackConflict，告警轉人工
+		//    failed  → ErrInvalidStatus
+		//    pending → 往下走
 		switch o.Status {
 		case StatusSuccess:
 			// 這裡拿著行鎖讀到的一定是最新狀態，所以併發的回調也會走到這裡
@@ -108,10 +122,13 @@ func (s *Service) Confirm(ctx context.Context, in ConfirmInput) error {
 			return ErrInvalidStatus
 		}
 
+		// 3. 金額比對：paid != amount → ErrAmountMismatch（先拒絕，之後可改轉人工）
 		if !in.PaidAmount.Equal(o.Amount) { // 一定要用 Equal，不能用 ==
 			return ErrAmountMismatch // 目前的規則：金額不符就拒絕，之後可以改成轉人工審核
 		}
 
+		// 4. wallet.Apply：bal +paid，biz=deposit，biz_id=order_no
+		//    （uk_biz 是最後一道防線，防重複入帳）
 		if _, err := s.wallet.Apply(ctx, tx, wallet.Change{
 			MemberID:      o.MemberID,
 			Currency:      o.Currency,
@@ -123,6 +140,7 @@ func (s *Service) Confirm(ctx context.Context, in ConfirmInput) error {
 			return fmt.Errorf("apply wallet: %w", err)
 		}
 
+		// 5. 更新單據：status=success、paid_amount、channel_ref_no
 		return s.repo.markSuccess(tx, o.ID, in.PaidAmount, in.ChannelRefNo)
 	})
 }
