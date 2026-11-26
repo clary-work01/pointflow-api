@@ -35,7 +35,7 @@ func setupFixture(t *testing.T, balance, frozen string) fixture {
 	t.Helper()
 	db := dbtest.DB(t)
 
-	m := member.Member{Username: uniq()}
+	m := member.Member{Username: uniq(), Status: member.StatusActive}
 	if err := db.Create(&m).Error; err != nil {
 		t.Fatalf("create member: %v", err)
 	}

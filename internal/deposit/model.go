@@ -6,12 +6,12 @@ import (
 	"github.com/shopspring/decimal"
 )
 
-type Status int8
+type Status string
 
 const (
-	StatusPending Status = 1
-	StatusSuccess Status = 2
-	StatusFailed  Status = 3
+	StatusPending Status = "pending"
+	StatusSuccess Status = "success"
+	StatusFailed  Status = "failed"
 )
 
 type Order struct {
