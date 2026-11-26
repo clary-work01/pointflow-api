@@ -33,7 +33,7 @@ func setupFixture(t *testing.T) fixture {
 	t.Helper()
 	db := dbtest.DB(t)
 
-	m := member.Member{Username: uniq()}
+	m := member.Member{Username: uniq(), Status: member.StatusActive}
 	if err := db.Create(&m).Error; err != nil {
 		t.Fatalf("create member: %v", err)
 	}
@@ -42,10 +42,11 @@ func setupFixture(t *testing.T) fixture {
 		t.Fatalf("create wallet: %v", err)
 	}
 
+	memberSvc := member.NewService(member.NewRepo(db))
 	walletSvc := wallet.NewService(wallet.NewRepo(db))
 	return fixture{
 		db:       db,
-		svc:      deposit.NewService(db, deposit.NewRepo(), walletSvc),
+		svc:      deposit.NewService(db, deposit.NewRepo(), walletSvc, memberSvc),
 		memberID: m.ID,
 		walletID: w.ID,
 	}
@@ -144,18 +145,59 @@ func TestCreate(t *testing.T) {
 
 func TestCreate_InvalidAmount(t *testing.T) {
 	t.Parallel()
-	// 參數檢查在碰 DB 之前，不需要 fixture
-	svc := deposit.NewService(nil, deposit.NewRepo(), nil)
+	f := setupFixture(t)
 
 	for _, amt := range []string{"0", "-1", "0.00001"} {
-		_, err := svc.Create(context.Background(), deposit.CreateInput{
-			MemberID: 1,
+		_, err := f.svc.Create(context.Background(), deposit.CreateInput{
+			MemberID: f.memberID,
 			Currency: currency,
 			Amount:   dec(amt),
 		})
 		if !errors.Is(err, deposit.ErrInvalidAmount) {
 			t.Errorf("amount %s: err = %v, want ErrInvalidAmount", amt, err)
 		}
+	}
+
+	// 被擋下的請求不能留下任何訂單
+	var n int64
+	if err := f.db.Model(&deposit.Order{}).
+		Where("member_id = ?", f.memberID).
+		Count(&n).Error; err != nil {
+		t.Fatalf("count orders: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("order count = %d, want 0", n)
+	}
+}
+
+func TestCreate_MemberFrozen(t *testing.T) {
+	t.Parallel()
+	f := setupFixture(t)
+	if err := f.db.Model(&member.Member{}).
+		Where("id = ?", f.memberID).
+		Update("status", "frozen").Error; err != nil {
+		t.Fatal(err)
+	}
+	_, err := f.svc.Create(context.Background(), deposit.CreateInput{
+		MemberID: f.memberID,
+		Currency: currency,
+		Amount:   dec("100"),
+	})
+	if !errors.Is(err, member.ErrMemberInactive) {
+		t.Fatalf("want ErrMemberInactive, got %v", err)
+	}
+}
+
+func TestCreate_CurrencyNotSupported(t *testing.T) {
+	t.Parallel()
+	f := setupFixture(t) // 只建了 TWD 錢包
+	_, err := f.svc.Create(context.Background(), deposit.CreateInput{
+		MemberID: f.memberID,
+		Currency: "USD",
+		Amount:   dec("100"),
+	})
+	if !errors.Is(err, deposit.ErrCurrencyNotSupported) {
+		t.Fatalf("want ErrCurrencyNotSupported, got %v", err)
 	}
 }
 
@@ -170,7 +212,7 @@ func TestConfirm(t *testing.T) {
 
 	got := f.loadOrder(t, o.ID)
 	if got.Status != deposit.StatusSuccess {
-		t.Errorf("status = %d, want success", got.Status)
+		t.Errorf("status = %s, want success", got.Status)
 	}
 	if !got.PaidAmount.Valid || !got.PaidAmount.Decimal.Equal(dec("100.5")) {
 		t.Errorf("paid_amount = %v, want 100.5", got.PaidAmount)
@@ -198,13 +240,23 @@ func TestConfirm_FailedOrder(t *testing.T) {
 		t.Fatalf("err = %v, want ErrInvalidStatus", err)
 	}
 	if got := f.loadOrder(t, o.ID); got.Status != deposit.StatusFailed {
-		t.Errorf("status = %d, want failed", got.Status)
+		t.Errorf("status = %s, want failed", got.Status)
 	}
 	f.assertBalance(t, "0")
 	f.assertTxnCount(t, o.OrderNo, 0)
 }
 
+func TestConfirm_OrderNotFound(t *testing.T) {
+	t.Parallel()
+	f := setupFixture(t)
+
+	if err := f.confirm("D_NOT_EXISTS", "100"); !errors.Is(err, deposit.ErrOrderNotFound) {
+		t.Fatalf("err = %v, want ErrOrderNotFound", err)
+	}
+}
+
 // 金流方沒收到我們的 200，過一陣子重送同一張單
+// 兩次送的 ChannelRefNo 和金額一樣
 func TestConfirm_Resend(t *testing.T) {
 	t.Parallel()
 	f := setupFixture(t)
@@ -220,13 +272,60 @@ func TestConfirm_Resend(t *testing.T) {
 	f.assertTxnCount(t, o.OrderNo, 1)
 }
 
-func TestConfirm_OrderNotFound(t *testing.T) {
+// 兩次送的 ChannelRefNo 或 金額不同
+func TestConfirm_ResendWithDifferentRef(t *testing.T) {
 	t.Parallel()
 	f := setupFixture(t)
+	o := f.createOrder(t, "100")
+	ctx := context.Background()
 
-	if err := f.confirm("D_NOT_EXISTS", "100"); !errors.Is(err, deposit.ErrOrderNotFound) {
-		t.Fatalf("err = %v, want ErrOrderNotFound", err)
+	if err := f.svc.Confirm(ctx, deposit.ConfirmInput{
+		OrderNo:      o.OrderNo,
+		PaidAmount:   dec("100"),
+		ChannelRefNo: "REF-1",
+	}); err != nil {
+		t.Fatal(err)
 	}
+
+	err := f.svc.Confirm(ctx, deposit.ConfirmInput{
+		OrderNo:      o.OrderNo,
+		PaidAmount:   dec("100"),
+		ChannelRefNo: "REF-2",
+	})
+	if !errors.Is(err, deposit.ErrCallbackConflict) {
+		t.Fatalf("want ErrCallbackConflict, got %v", err)
+	}
+
+	// 餘額只能入帳一次
+	f.assertBalance(t, "100")
+	f.assertTxnCount(t, o.OrderNo, 1)
+}
+func TestConfirm_ResendWithDifferentAmount(t *testing.T) {
+	t.Parallel()
+	f := setupFixture(t)
+	o := f.createOrder(t, "100")
+	ctx := context.Background()
+
+	if err := f.svc.Confirm(ctx, deposit.ConfirmInput{
+		OrderNo:      o.OrderNo,
+		PaidAmount:   dec("100"),
+		ChannelRefNo: "REF-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	err := f.svc.Confirm(ctx, deposit.ConfirmInput{
+		OrderNo:      o.OrderNo,
+		PaidAmount:   dec("200"),
+		ChannelRefNo: "REF-1",
+	})
+	if !errors.Is(err, deposit.ErrCallbackConflict) {
+		t.Fatalf("want ErrCallbackConflict, got %v", err)
+	}
+
+	// 餘額只能入帳一次
+	f.assertBalance(t, "100")
+	f.assertTxnCount(t, o.OrderNo, 1)
 }
 
 func TestConfirm_AmountMismatch(t *testing.T) {
@@ -240,7 +339,7 @@ func TestConfirm_AmountMismatch(t *testing.T) {
 
 	// 整筆 rollback：單還是 pending、錢包沒動、沒有帳變
 	if got := f.loadOrder(t, o.ID); got.Status != deposit.StatusPending {
-		t.Errorf("status = %d, want pending", got.Status)
+		t.Errorf("status = %s, want pending", got.Status)
 	}
 	f.assertBalance(t, "0")
 	f.assertTxnCount(t, o.OrderNo, 0)
@@ -272,7 +371,7 @@ func TestConfirm_Concurrent(t *testing.T) {
 	}
 
 	if got := f.loadOrder(t, o.ID); got.Status != deposit.StatusSuccess {
-		t.Errorf("status = %d, want success", got.Status)
+		t.Errorf("status = %s, want success", got.Status)
 	}
 	f.assertBalance(t, "100")
 	f.assertTxnCount(t, o.OrderNo, 1)

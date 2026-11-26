@@ -58,3 +58,8 @@ func (s *Service) Apply(ctx context.Context, tx *gorm.DB, c Change) (*WalletTxn,
 	}
 	return t, nil
 }
+
+// EnsureExists 給其他 feature 建單前檢查用（非交易、不加鎖）
+func (s *Service) EnsureExists(ctx context.Context, memberID int64, currency string) error {
+	return s.repo.exists(ctx, memberID, currency)
+}

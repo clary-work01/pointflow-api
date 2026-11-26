@@ -57,3 +57,19 @@ func (r *Repo) updateBalances(ctx context.Context, tx *gorm.DB, walletID int64, 
 	}
 	return nil
 }
+
+// exists 只確認錢包存在，不加鎖、只撈 id
+func (r *Repo) exists(ctx context.Context, memberID int64, currency string) error {
+	var w Wallet
+	err := r.db.WithContext(ctx).
+		Select("id").
+		Where("member_id = ? AND currency = ?", memberID, currency).
+		Take(&w).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return ErrWalletNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("check wallet (member=%d, currency=%s): %w", memberID, currency, err)
+	}
+	return nil
+}
