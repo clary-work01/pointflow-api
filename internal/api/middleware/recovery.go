@@ -27,7 +27,7 @@ func Recovery(logger *slog.Logger) gin.HandlerFunc {
 			}
 
 			// 2. client 斷線 (broken pipe / connection reset)：寫不回去了，記個 warn 就好
-			if isBrokenPipe(c) {
+			if isBrokenPipe(rec) {
 				logger.LogAttrs(c.Request.Context(), slog.LevelWarn, "client disconnected",
 					slog.Any("error", rec),
 					slog.String("path", c.Request.URL.Path),
@@ -58,7 +58,7 @@ func Recovery(logger *slog.Logger) gin.HandlerFunc {
 			}
 
 			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{
-				"code":    "INTERNAL_ERROR",
+				"code":    "internal_error",
 				"message": "internal server error",
 			})
 		}()
