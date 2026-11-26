@@ -1,7 +1,6 @@
 package middleware
 
 import (
-	"log/slog"
 	"regexp"
 
 	"github.com/clary-work01/pointflow-api/internal/platform/reqctx"
@@ -19,7 +18,6 @@ func RequestID() gin.HandlerFunc {
 			id = uuid.NewString()
 		}
 
-		slog.Info("requestid", "id", id)
 		c.Request = c.Request.WithContext(reqctx.WithRequestID(c.Request.Context(), id))
 		c.Header("X-Request-ID", id)
 		c.Next()
