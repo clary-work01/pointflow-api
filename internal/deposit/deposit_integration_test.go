@@ -3,16 +3,13 @@ package deposit_test
 import (
 	"context"
 	"errors"
-	"strings"
-	"sync"
 	"testing"
 
 	"github.com/clary-work01/pointflow-api/internal/deposit"
 	"github.com/clary-work01/pointflow-api/internal/member"
 	"github.com/clary-work01/pointflow-api/internal/platform/dbtest"
+	"github.com/clary-work01/pointflow-api/internal/platform/testx"
 	"github.com/clary-work01/pointflow-api/internal/wallet"
-	"github.com/google/uuid"
-	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 )
 
@@ -26,14 +23,11 @@ type fixture struct {
 	walletID int64
 }
 
-func uniq() string                 { return strings.ReplaceAll(uuid.NewString(), "-", "") }
-func dec(s string) decimal.Decimal { return decimal.RequireFromString(s) }
-
 func setupFixture(t *testing.T) fixture {
 	t.Helper()
 	db := dbtest.DB(t)
 
-	m := member.Member{Username: uniq(), Status: member.StatusActive}
+	m := member.Member{Username: testx.Uniq(), Status: member.StatusActive}
 	if err := db.Create(&m).Error; err != nil {
 		t.Fatalf("create member: %v", err)
 	}
@@ -57,7 +51,7 @@ func (f *fixture) createOrder(t *testing.T, amount string) *deposit.Order {
 	o, err := f.svc.Create(context.Background(), deposit.CreateInput{
 		MemberID: f.memberID,
 		Currency: currency,
-		Amount:   dec(amount),
+		Amount:   testx.Dec(amount),
 	})
 	if err != nil {
 		t.Fatalf("create order: %v", err)
@@ -68,7 +62,7 @@ func (f *fixture) createOrder(t *testing.T, amount string) *deposit.Order {
 func (f *fixture) confirm(orderNo, paid string) error {
 	return f.svc.Confirm(context.Background(), deposit.ConfirmInput{
 		OrderNo:      orderNo,
-		PaidAmount:   dec(paid),
+		PaidAmount:   testx.Dec(paid),
 		ChannelRefNo: "CH" + orderNo,
 	})
 }
@@ -89,7 +83,7 @@ func (f *fixture) assertBalance(t *testing.T, want string) {
 	if err := f.db.First(&w, f.walletID).Error; err != nil {
 		t.Fatalf("load wallet: %v", err)
 	}
-	if !w.Balance.Equal(dec(want)) {
+	if !w.Balance.Equal(testx.Dec(want)) {
 		t.Errorf("balance = %s, want %s", w.Balance, want)
 	}
 }
@@ -109,24 +103,6 @@ func (f *fixture) assertTxnCount(t *testing.T, orderNo string, want int64) {
 	}
 }
 
-func runConcurrently(n int, fn func() error) []error {
-	var wg sync.WaitGroup
-	errs := make([]error, n)
-	start := make(chan struct{})
-
-	for i := range n {
-		wg.Go(func() {
-			<-start
-			errs[i] = fn()
-		})
-
-	}
-
-	close(start)
-	wg.Wait()
-	return errs
-}
-
 func TestCreate(t *testing.T) {
 	t.Parallel()
 	f := setupFixture(t)
@@ -134,7 +110,7 @@ func TestCreate(t *testing.T) {
 	o := f.createOrder(t, "100.5")
 	got := f.loadOrder(t, o.ID)
 	if got.OrderNo != o.OrderNo || got.Status != deposit.StatusPending ||
-		!got.Amount.Equal(dec("100.5")) {
+		!got.Amount.Equal(testx.Dec("100.5")) {
 		t.Errorf("order = %+v", got)
 	}
 	if got.PaidAmount.Valid {
@@ -151,7 +127,7 @@ func TestCreate_InvalidAmount(t *testing.T) {
 		_, err := f.svc.Create(context.Background(), deposit.CreateInput{
 			MemberID: f.memberID,
 			Currency: currency,
-			Amount:   dec(amt),
+			Amount:   testx.Dec(amt),
 		})
 		if !errors.Is(err, deposit.ErrInvalidAmount) {
 			t.Errorf("amount %s: err = %v, want ErrInvalidAmount", amt, err)
@@ -181,7 +157,7 @@ func TestCreate_MemberFrozen(t *testing.T) {
 	_, err := f.svc.Create(context.Background(), deposit.CreateInput{
 		MemberID: f.memberID,
 		Currency: currency,
-		Amount:   dec("100"),
+		Amount:   testx.Dec("100"),
 	})
 	if !errors.Is(err, member.ErrMemberInactive) {
 		t.Fatalf("want ErrMemberInactive, got %v", err)
@@ -194,7 +170,7 @@ func TestCreate_CurrencyNotSupported(t *testing.T) {
 	_, err := f.svc.Create(context.Background(), deposit.CreateInput{
 		MemberID: f.memberID,
 		Currency: "USD",
-		Amount:   dec("100"),
+		Amount:   testx.Dec("100"),
 	})
 	if !errors.Is(err, deposit.ErrCurrencyNotSupported) {
 		t.Fatalf("want ErrCurrencyNotSupported, got %v", err)
@@ -214,7 +190,7 @@ func TestConfirm(t *testing.T) {
 	if got.Status != deposit.StatusSuccess {
 		t.Errorf("status = %s, want success", got.Status)
 	}
-	if !got.PaidAmount.Valid || !got.PaidAmount.Decimal.Equal(dec("100.5")) {
+	if !got.PaidAmount.Valid || !got.PaidAmount.Decimal.Equal(testx.Dec("100.5")) {
 		t.Errorf("paid_amount = %v, want 100.5", got.PaidAmount)
 	}
 	if got.ChannelRefNo == nil || *got.ChannelRefNo != "CH"+o.OrderNo {
@@ -281,7 +257,7 @@ func TestConfirm_ResendWithDifferentRef(t *testing.T) {
 
 	if err := f.svc.Confirm(ctx, deposit.ConfirmInput{
 		OrderNo:      o.OrderNo,
-		PaidAmount:   dec("100"),
+		PaidAmount:   testx.Dec("100"),
 		ChannelRefNo: "REF-1",
 	}); err != nil {
 		t.Fatal(err)
@@ -289,7 +265,7 @@ func TestConfirm_ResendWithDifferentRef(t *testing.T) {
 
 	err := f.svc.Confirm(ctx, deposit.ConfirmInput{
 		OrderNo:      o.OrderNo,
-		PaidAmount:   dec("100"),
+		PaidAmount:   testx.Dec("100"),
 		ChannelRefNo: "REF-2",
 	})
 	if !errors.Is(err, deposit.ErrCallbackConflict) {
@@ -308,7 +284,7 @@ func TestConfirm_ResendWithDifferentAmount(t *testing.T) {
 
 	if err := f.svc.Confirm(ctx, deposit.ConfirmInput{
 		OrderNo:      o.OrderNo,
-		PaidAmount:   dec("100"),
+		PaidAmount:   testx.Dec("100"),
 		ChannelRefNo: "REF-1",
 	}); err != nil {
 		t.Fatal(err)
@@ -316,7 +292,7 @@ func TestConfirm_ResendWithDifferentAmount(t *testing.T) {
 
 	err := f.svc.Confirm(ctx, deposit.ConfirmInput{
 		OrderNo:      o.OrderNo,
-		PaidAmount:   dec("200"),
+		PaidAmount:   testx.Dec("200"),
 		ChannelRefNo: "REF-1",
 	})
 	if !errors.Is(err, deposit.ErrCallbackConflict) {
@@ -358,7 +334,7 @@ func TestConfirm_Concurrent(t *testing.T) {
 	o := f.createOrder(t, "100")
 
 	const workers = 20
-	errs := runConcurrently(workers, func() error {
+	errs := testx.RunConcurrently(workers, func() error {
 		return f.confirm(o.OrderNo, "100")
 	})
 
@@ -389,7 +365,7 @@ func TestConfirm_ConcurrentDifferentOrders(t *testing.T) {
 	}
 
 	const workers = 10
-	errs := runConcurrently(workers, func() error {
+	errs := testx.RunConcurrently(workers, func() error {
 		return f.confirm(<-orders, "10")
 	})
 	for i, err := range errs {
