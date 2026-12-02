@@ -1,0 +1,12 @@
+ALTER TABLE deposit_orders
+    DROP INDEX uk_merchant_ref,
+    DROP INDEX idx_merchant_created,
+    DROP INDEX idx_status_expired_at,
+    DROP COLUMN pay_method,
+    DROP COLUMN channel_id,
+    DROP COLUMN merchant_id,
+    DROP COLUMN provider_code,
+    DROP COLUMN channel_fee,
+    DROP COLUMN pay_url,
+    DROP COLUMN expired_at,
+    DROP COLUMN paid_at;

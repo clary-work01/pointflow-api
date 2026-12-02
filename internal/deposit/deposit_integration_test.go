@@ -40,7 +40,7 @@ func setupFixture(t *testing.T) fixture {
 	walletSvc := wallet.NewService(wallet.NewRepo(db))
 	return fixture{
 		db:       db,
-		svc:      deposit.NewService(db, deposit.NewRepo(), walletSvc, memberSvc),
+		svc:      deposit.NewService(db, deposit.NewRepo(), walletSvc, memberSvc, nil),
 		memberID: m.ID,
 		walletID: w.ID,
 	}

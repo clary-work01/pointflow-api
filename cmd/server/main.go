@@ -15,6 +15,8 @@ import (
 	"github.com/clary-work01/pointflow-api/internal/deposit"
 	"github.com/clary-work01/pointflow-api/internal/infra/db"
 	"github.com/clary-work01/pointflow-api/internal/member"
+	"github.com/clary-work01/pointflow-api/internal/payment"
+	"github.com/clary-work01/pointflow-api/internal/payment/adapters/demopay"
 	"github.com/clary-work01/pointflow-api/internal/platform/config"
 	"github.com/clary-work01/pointflow-api/internal/platform/logx"
 	"github.com/clary-work01/pointflow-api/internal/wallet"
@@ -68,10 +70,28 @@ func run() error {
 	}()
 
 	// ---- Wiring ----
+	cipher, err := payment.NewCipher(
+		cfg.PaymentKeyVersion,
+		map[int][]byte{cfg.PaymentKeyVersion: cfg.PaymentEncKey},
+	)
+	if err != nil {
+		return fmt.Errorf("init payment cipher: %w", err)
+	}
+
+	registry, err := payment.NewRegistry(
+		demopay.New(payment.NewHTTPClient(10 * time.Second)),
+	)
+	if err != nil {
+		return fmt.Errorf("init payment registry: %w", err)
+	}
+
 	memberSvc := member.NewService(member.NewRepo(gormDB))
 	walletSvc := wallet.NewService(wallet.NewRepo(gormDB))
-	depositSvc := deposit.NewService(gormDB, deposit.NewRepo(), walletSvc, memberSvc)
+	paymentSvc := payment.NewService(gormDB, payment.NewRepo(), registry, cipher, cfg.CallbackBaseURL)
+	depositSvc := deposit.NewService(gormDB, deposit.NewRepo(), walletSvc, memberSvc, paymentSvc)
+
 	depositH := deposit.NewHandler(depositSvc)
+	// depositCBH := deposit.NewCallbackHandler(depositSvc, paymentSvc)
 
 	// ---- Routes  ----
 	r := api.NewRouter(cfg.IsProduction(), logger, depositH)

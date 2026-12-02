@@ -7,22 +7,32 @@ import (
 	"time"
 
 	"github.com/clary-work01/pointflow-api/internal/member"
+	"github.com/clary-work01/pointflow-api/internal/payment"
 	"github.com/clary-work01/pointflow-api/internal/wallet"
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 )
 
-const maxOrderNoAttempts = 3
+const (
+	maxOrderNoAttempts = 3
+	depositTTL         = 15 * time.Minute
+)
 
-type Service struct {
-	db     *gorm.DB // 只用來開交易、或傳給 repo 做非交易的讀取
-	repo   *Repo
-	wallet *wallet.Service
-	member *member.Service
+type PaymentService interface {
+	SelectDepositChannel(ctx context.Context, currency, payMethod string, amount decimal.Decimal) (*payment.Channel, error)
+	CreateDeposit(ctx context.Context, ch *payment.Channel, req payment.DepositRequest) (*payment.DepositResult, error)
 }
 
-func NewService(db *gorm.DB, repo *Repo, w *wallet.Service, m *member.Service) *Service {
-	return &Service{db: db, repo: repo, wallet: w, member: m}
+type Service struct {
+	db      *gorm.DB // 只用來開交易、或傳給 repo 做非交易的讀取
+	repo    *Repo
+	wallet  *wallet.Service
+	member  *member.Service
+	payment PaymentService
+}
+
+func NewService(db *gorm.DB, repo *Repo, w *wallet.Service, m *member.Service, p PaymentService) *Service {
+	return &Service{db: db, repo: repo, wallet: w, member: m, payment: p}
 }
 
 func (s *Service) Create(ctx context.Context, in CreateInput) (*Order, error) {
@@ -48,20 +58,35 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (*Order, error) {
 		return nil, fmt.Errorf("check wallet: %w", err)
 	}
 
-	// 4. 產生 order_no，insert status=pending
+	// 4. 選通道（ErrNoAvailableChannel → 4xx：這個金額 / 方式目前沒有可用通道）
+	ch, err := s.payment.SelectDepositChannel(ctx, in.Currency, in.PayMethod, in.Amount)
+	if err != nil {
+		return nil, fmt.Errorf("select channel: %w", err)
+	}
+
+	// 5. 建單（撞號重試照舊，只是多帶通道資訊） 產生 order_no，insert status=pending
 	//    撞號 → 重試，最多 3 次；3 次都撞 → 當成 bug，回 500
 	// 撞號處理：UNIQUE 鍵加上重試
 	// 連續撞號 3 次幾乎不可能發生， 真的發生的話，多半是隨機數或 encoding 寫錯了，所以要當成非預期錯誤，回 500 並 log ERROR，不要繼續重試
+	var o *Order
 	for range maxOrderNoAttempts {
 		// 每次重試都用新的 struct，避免上一輪失敗留下的欄位（ID、時間）被帶進來
-		o := &Order{
-			OrderNo:  newOrderNo(time.Now()),
-			MemberID: in.MemberID,
-			Currency: in.Currency,
-			Amount:   in.Amount,
-			Status:   StatusPending,
+		now := time.Now()
+		expiredAt := now.Add(depositTTL)
+		cand := &Order{
+			OrderNo:      newOrderNo(now),
+			MemberID:     in.MemberID,
+			Currency:     in.Currency,
+			Amount:       in.Amount,
+			Status:       StatusPending,
+			PayMethod:    &in.PayMethod,
+			ChannelID:    &ch.ID,
+			MerchantID:   &ch.MerchantID,
+			ProviderCode: &ch.ProviderCode,
+			ChannelFee:   decimal.NewNullDecimal(ch.Fee(in.Amount)),
+			ExpiredAt:    &expiredAt,
 		}
-		err := s.repo.insert(s.db.WithContext(ctx), o)
+		err := s.repo.insert(s.db.WithContext(ctx), cand)
 		if errors.Is(err, ErrDuplicateOrderNo) {
 			continue
 		}
@@ -69,10 +94,41 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (*Order, error) {
 			return nil, err
 		}
 
-		// 5. 回傳 order（之後接金流：這裡要回付款連結）
-		return o, nil
+		o = cand
+		break
 	}
-	return nil, fmt.Errorf("create deposit order: %d attempts: %w", maxOrderNoAttempts, ErrDuplicateOrderNo)
+	if o == nil {
+		return nil, fmt.Errorf("create deposit order: %d attempts: %w", maxOrderNoAttempts, ErrDuplicateOrderNo)
+	}
+
+	// 6. 呼叫支付商下單：一定要在 DB 交易「外面」，不能拿著連線 / 鎖去等外部 HTTP
+	// 會員中途斷線也要把這次呼叫做完，不然會變成「不知道對方有沒有建單」
+	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	res, err := s.payment.CreateDeposit(pctx, ch, payment.DepositRequest{
+		OrderNo:  o.OrderNo,
+		MemberID: o.MemberID,
+		Amount:   o.Amount,
+		Currency: o.Currency,
+		ClientIP: in.ClientIP,
+	})
+	if err != nil {
+		if payment.IsDefinitiveFailure(err) {
+			// 確定對方沒建單 → 直接關單
+			if mErr := s.repo.markFailed(s.db.WithContext(pctx), o.ID); mErr != nil {
+				return nil, fmt.Errorf("mark failed after provider rejected (%v): %w", err, mErr)
+			}
+		}
+		// timeout / 5xx：不知道對方有沒有建單 → 保持 pending，
+		// 交給超時排程反查後再決定，回調如果晚到，pending 的單還是能正常入帳
+		return nil, fmt.Errorf("create provider order: %w", err)
+	}
+	// 7. 存付款連結
+	if err := s.repo.setPayURL(s.db.WithContext(pctx), o.ID, res.PayURL); err != nil {
+		return nil, err
+	}
+	o.PayURL = &res.PayURL
+	return o, nil
 }
 
 // Get 查自己的單。別人的單也回 ErrOrderNotFound（404），

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/clary-work01/pointflow-api/internal/member"
+	"github.com/clary-work01/pointflow-api/internal/payment"
 	"github.com/clary-work01/pointflow-api/internal/platform/httpx"
 	"github.com/clary-work01/pointflow-api/internal/platform/reqctx"
 	"github.com/clary-work01/pointflow-api/internal/wallet"
@@ -28,32 +29,25 @@ func (h *Handler) RegisterRoutes(member *gin.RouterGroup) {
 	member.GET("/deposits/:order_no", h.get)
 }
 
-func (h *Handler) RegisterCallbackRoutes(g *gin.RouterGroup) {
-	g.POST("/deposits", h.callback)
-}
-
 // ---- request / response ----
 
 type createReq struct {
 	Currency string `json:"currency" binding:"required,len=3,uppercase"`
 	// 合法性（> 0、最多 4 位小數）交給 service 的 wallet.ValidAmount 判斷，規則只寫一份
 	// 接受 JSON 數字或字串；沒帶時是 0，會被 ValidAmount 擋成 invalid_amount
-	Amount decimal.Decimal `json:"amount"`
-}
-
-type callbackReq struct {
-	OrderNo      string          `json:"order_no" binding:"required,max=32"`
-	PaidAmount   decimal.Decimal `json:"paid_amount"`
-	ChannelRefNo string          `json:"channel_ref_no" binding:"required,max=64"`
+	Amount    decimal.Decimal `json:"amount"`
+	PayMethod string          `json:"pay_method" binding:"required,max=32"`
 }
 
 type orderResp struct {
-	OrderNo    string    `json:"order_no"`
-	Status     string    `json:"status"`
-	Currency   string    `json:"currency"`
-	Amount     string    `json:"amount"` // 金額一律用字串回，避免前端 JS 的 float 精度問題
-	PaidAmount *string   `json:"paid_amount"`
-	CreatedAt  time.Time `json:"created_at"`
+	OrderNo    string     `json:"order_no"`
+	Status     string     `json:"status"`
+	Currency   string     `json:"currency"`
+	Amount     string     `json:"amount"` // 金額一律用字串回，避免前端 JS 的 float 精度問題
+	PaidAmount *string    `json:"paid_amount"`
+	CreatedAt  time.Time  `json:"created_at"`
+	PayURL     *string    `json:"pay_url"`
+	ExpiredAt  *time.Time `json:"expired_at"`
 }
 
 func toOrderResp(o *Order) orderResp {
@@ -63,7 +57,10 @@ func toOrderResp(o *Order) orderResp {
 		Currency:  o.Currency,
 		Amount:    o.Amount.StringFixed(wallet.AmountScale),
 		CreatedAt: o.CreatedAt,
+		PayURL:    o.PayURL,
+		ExpiredAt: o.ExpiredAt,
 	}
+
 	if o.PaidAmount.Valid {
 		s := o.PaidAmount.Decimal.StringFixed(wallet.AmountScale)
 		r.PaidAmount = &s
@@ -88,9 +85,11 @@ func (h *Handler) create(c *gin.Context) {
 	}
 
 	o, err := h.svc.Create(c.Request.Context(), CreateInput{
-		MemberID: memberID,
-		Currency: req.Currency,
-		Amount:   req.Amount,
+		MemberID:  memberID,
+		Currency:  req.Currency,
+		Amount:    req.Amount,
+		PayMethod: req.PayMethod,
+		ClientIP:  c.ClientIP(),
 	})
 	if err != nil {
 		c.Error(toHTTPError(err))
@@ -115,27 +114,6 @@ func (h *Handler) get(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, toOrderResp(o))
-}
-
-func (h *Handler) callback(c *gin.Context) {
-	var req callbackReq
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.Error(httpx.BadRequest(err))
-		return
-	}
-
-	if err := h.svc.Confirm(c.Request.Context(), ConfirmInput{
-		OrderNo:      req.OrderNo,
-		PaidAmount:   req.PaidAmount,
-		ChannelRefNo: req.ChannelRefNo,
-	}); err != nil {
-		c.Error(toHTTPError(err))
-		return
-	}
-
-	// 第一次入帳和重送都會走到這裡，都回 200，金流才會停止重送。
-	// 實際接金流時，這裡要照對方規格回應（很多家要求回純文字 "success"）。
-	c.JSON(http.StatusOK, gin.H{"code": "OK"})
 }
 
 // ---- error mapping ----
@@ -193,6 +171,27 @@ func toHTTPError(err error) error {
 			Status: http.StatusInternalServerError,
 			Code:   "callback_conflict",
 			Msg:    "callback conflicts with confirmed order",
+			Err:    err,
+		}
+	case errors.Is(err, payment.ErrNoAvailableChannel):
+		return &httpx.Error{
+			Status: http.StatusUnprocessableEntity,
+			Code:   "no_available_channel",
+			Msg:    "no payment channel available for this amount or method",
+			Err:    err,
+		}
+	case errors.Is(err, payment.ErrInvalidAmount):
+		return &httpx.Error{
+			Status: http.StatusBadRequest,
+			Code:   "invalid_amount",
+			Msg:    "amount precision not supported by payment channel",
+			Err:    err,
+		}
+	case errors.Is(err, payment.ErrProviderRejected):
+		return &httpx.Error{
+			Status: http.StatusBadGateway,
+			Code:   "payment_unavailable",
+			Msg:    "payment provider unavailable, please try again",
 			Err:    err,
 		}
 	}

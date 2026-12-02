@@ -27,11 +27,8 @@ func NewRouter(isProd bool, logger *slog.Logger, depositH *deposit.Handler) *gin
 	member := r.Group("/api/v1", middleware.DevMemberID())
 	depositH.RegisterRoutes(member)
 
-	// TODO(payment_channels): 改成 /callback/deposits/:channel，由各家 adapter 驗簽。
-	// 在那之前回調沒有驗簽，只能在 dev 開放。
-	if !isProd {
-		depositH.RegisterCallbackRoutes(r.Group("/callback"))
-	}
+	// cb := r.Group("/callback") // 不掛 DevMemberID
+	// depositCBH.RegisterRoutes(cb)
 
 	return r
 }
